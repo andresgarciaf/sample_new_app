@@ -5,11 +5,12 @@ resources:
       description: Sample governed app - only reaches prod after the governance gate approves.
       source_code_path: ../src
       config:
-        # command lives in src/app.yaml (the file the Apps runtime reads). Only
-        # env is set here because ${var.*} resolves in DAB files, not app.yaml.
+        # Start command lives ONLY in src/app.yaml - that is the file the Apps
+        # runtime reads (config.command here does not reliably apply; without
+        # app.yaml the runtime fell back to `python app.py` and crashed). env is
+        # here because ${var.*} resolves in DAB files, not in a plain app.yaml.
+        # Gate tags live in databricks.yml prod presets.tags.
         env:
-          # Resolved by DABs from the prod target's variables/presets. app.yaml
-          # cannot resolve ${var.*}, so the metadata is injected here.
           - name: PROJECT_ID
             value: ${var.project_id}
           - name: DATA_CLASSIFICATION
