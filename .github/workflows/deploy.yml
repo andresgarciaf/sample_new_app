@@ -3,6 +3,12 @@ name: Governed deploy
 # Extracts governance metadata (project_id + prod tag keys) from databricks.yml,
 # validates it against the governance gate API, and only deploys to prod if the
 # project is registered, approved, in a production stage, and carries the tags.
+#
+# DEMO-SCOPE TRUST NOTE: project_id and the required tag keys are read from the
+# same databricks.yml being deployed, so the repo self-attests its identity. A
+# production gate would bind project_id to the repo/workspace identity out of
+# band (a mapping the pushing repo cannot edit), not to a mutable file in the
+# deploy. Kept simple here for the demo.
 
 on:
   push:
@@ -25,6 +31,9 @@ jobs:
           if [ -z "$PROJECT_ID" ] || [ "$PROJECT_ID" = "null" ]; then
             echo "::error::No project_id declared in databricks.yml"; exit 1
           fi
+          if [ -z "$TAG_KEYS" ] || [ "$TAG_KEYS" = "null" ]; then
+            echo "::error::No prod tags declared in databricks.yml (.targets.prod.presets.tags)"; exit 1
+          fi
           echo "project_id=$PROJECT_ID" >> "$GITHUB_OUTPUT"
           echo "tag_keys=$TAG_KEYS" >> "$GITHUB_OUTPUT"
           echo "Extracted project_id=$PROJECT_ID tags=$TAG_KEYS"
@@ -39,11 +48,16 @@ jobs:
           set -euo pipefail
           URL="${GOVERNANCE_APP_URL}/api/gate/${{ steps.meta.outputs.project_id }}?required_tags=${{ steps.meta.outputs.tag_keys }}"
           echo "Calling gate: $URL"
-          HTTP=$(curl -sS -L -o resp.json -w "%{http_code}" \
+          # No -L: a bad/expired token makes Databricks app auth 302 to a login
+          # page that returns 200. Following it would fail OPEN. Instead we do not
+          # follow redirects and require allowed==true in the JSON body, so an auth
+          # redirect (HTML, no 'allowed' field) fails CLOSED.
+          HTTP=$(curl -sS -o resp.json -w "%{http_code}" \
             -H "Authorization: Bearer ${DATABRICKS_TOKEN}" "$URL")
           echo "Gate response ($HTTP):"; cat resp.json; echo
-          if [ "$HTTP" != "200" ]; then
-            echo "::error::Governance gate rejected this deploy (HTTP $HTTP)"; exit 1
+          ALLOWED=$(jq -r '.allowed // false' resp.json 2>/dev/null || echo false)
+          if [ "$HTTP" != "200" ] || [ "$ALLOWED" != "true" ]; then
+            echo "::error::Governance gate rejected this deploy (HTTP $HTTP, allowed=$ALLOWED)"; exit 1
           fi
           echo "Governance gate passed."
 
