@@ -1,0 +1,52 @@
+name: Governed deploy
+
+# Extracts governance metadata (project_id + prod tag keys) from databricks.yml,
+# validates it against the governance gate API, and only deploys to prod if the
+# project is registered, approved, in a production stage, and carries the tags.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Extract governance metadata from databricks.yml
+        id: meta
+        run: |
+          set -euo pipefail
+          PROJECT_ID=$(yq -r '.variables.project_id.default' databricks.yml)
+          TAG_KEYS=$(yq -r '.targets.prod.presets.tags | keys | join(",")' databricks.yml)
+          if [ -z "$PROJECT_ID" ] || [ "$PROJECT_ID" = "null" ]; then
+            echo "::error::No project_id declared in databricks.yml"; exit 1
+          fi
+          echo "project_id=$PROJECT_ID" >> "$GITHUB_OUTPUT"
+          echo "tag_keys=$TAG_KEYS" >> "$GITHUB_OUTPUT"
+          echo "Extracted project_id=$PROJECT_ID tags=$TAG_KEYS"
+
+      - name: Validate against governance gate
+        env:
+          GOVERNANCE_APP_URL: ${{ vars.GOVERNANCE_APP_URL }}
+        run: |
+          set -euo pipefail
+          URL="${GOVERNANCE_APP_URL}/api/gate/${{ steps.meta.outputs.project_id }}?required_tags=${{ steps.meta.outputs.tag_keys }}"
+          echo "Calling gate: $URL"
+          HTTP=$(curl -sS -o resp.json -w "%{http_code}" "$URL")
+          echo "Gate response ($HTTP):"; cat resp.json; echo
+          if [ "$HTTP" != "200" ]; then
+            echo "::error::Governance gate rejected this deploy (HTTP $HTTP)"; exit 1
+          fi
+          echo "Governance gate passed."
+
+      - name: Install Databricks CLI
+        uses: databricks/setup-cli@main
+
+      - name: Deploy to prod
+        env:
+          DATABRICKS_HOST: ${{ secrets.DATABRICKS_HOST }}
+          DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_TOKEN }}
+        run: databricks bundle deploy --target prod
