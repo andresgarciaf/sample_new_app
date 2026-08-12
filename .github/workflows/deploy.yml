@@ -12,6 +12,7 @@ on:
 jobs:
   deploy:
     runs-on: ubuntu-latest
+    environment: databricks
     steps:
       - uses: actions/checkout@v4
 
@@ -31,11 +32,15 @@ jobs:
       - name: Validate against governance gate
         env:
           GOVERNANCE_APP_URL: ${{ vars.GOVERNANCE_APP_URL }}
+          # The governance app is behind Databricks app auth; authenticate the
+          # gate call with the workspace token from the 'databricks' environment.
+          DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_TOKEN }}
         run: |
           set -euo pipefail
           URL="${GOVERNANCE_APP_URL}/api/gate/${{ steps.meta.outputs.project_id }}?required_tags=${{ steps.meta.outputs.tag_keys }}"
           echo "Calling gate: $URL"
-          HTTP=$(curl -sS -o resp.json -w "%{http_code}" "$URL")
+          HTTP=$(curl -sS -L -o resp.json -w "%{http_code}" \
+            -H "Authorization: Bearer ${DATABRICKS_TOKEN}" "$URL")
           echo "Gate response ($HTTP):"; cat resp.json; echo
           if [ "$HTTP" != "200" ]; then
             echo "::error::Governance gate rejected this deploy (HTTP $HTTP)"; exit 1
