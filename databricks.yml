@@ -15,7 +15,7 @@ variables:
     description: The schema to use
   project_id:
     description: Governance project id (from the governance app). The deploy workflow validates this against the gate API before prod deploy.
-    default: "slp-087cd99a"
+    default: "slp-6f614bce"
 
 targets:
   dev:
@@ -41,7 +41,7 @@ targets:
     presets:
       tags:
         project_id: ${var.project_id}
-        data_classification: internal
+        data_classification: confidential
         cost_center: sts-demo
     variables:
       catalog: amer_sts_persistent_ws
