@@ -40,8 +40,11 @@ targets:
     # these tag keys from source and validates the project against the gate API.
     presets:
       tags:
+        # Mandatory governance keys the gate validates by value:
         project_id: ${var.project_id}
         data_classification: confidential
+        development_stage: production
+        # Good-to-have (not decisive):
         cost_center: sts-demo
     variables:
       catalog: amer_sts_persistent_ws

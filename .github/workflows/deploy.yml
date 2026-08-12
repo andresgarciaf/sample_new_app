@@ -64,11 +64,63 @@ jobs:
           HTTP=$(curl -sS -o resp.json -w "%{http_code}" \
             -H "Authorization: Bearer ${DATABRICKS_TOKEN}" "$URL")
           echo "Gate response ($HTTP):"; cat resp.json; echo
-          ALLOWED=$(jq -r '.allowed // false' resp.json 2>/dev/null || echo false)
-          if [ "$HTTP" != "200" ] || [ "$ALLOWED" != "true" ]; then
-            echo "::error::Governance gate rejected this deploy (HTTP $HTTP, allowed=$ALLOWED)"; exit 1
+
+          # Is the response valid JSON at all? A non-JSON body means the gate was
+          # never reached - typically Databricks app auth returned an HTML login
+          # page (bad/expired DATABRICKS_TOKEN) or GOVERNANCE_APP_URL is wrong.
+          # NOTE: check JSON validity separately from the boolean value - `jq -e`
+          # exits non-zero when the value is literally `false`, which would send
+          # every legitimate rejection down this branch.
+          if ! jq -e . resp.json >/dev/null 2>&1; then
+            {
+              echo "### Governance gate: FAILED (invalid response)"
+              echo "HTTP $HTTP - the gate did not return JSON. This usually means the"
+              echo "\`DATABRICKS_TOKEN\` is missing/expired (Databricks app auth returned a"
+              echo "login page) or \`GOVERNANCE_APP_URL\` is wrong."
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::Governance gate returned a non-JSON response (HTTP $HTTP). Check DATABRICKS_TOKEN and GOVERNANCE_APP_URL."
+            exit 1
           fi
-          echo "Governance gate passed."
+
+          ALLOWED=$(jq -r '.allowed // false' resp.json)
+          REASON=$(jq -r '.reason // "no reason returned"' resp.json)
+          STATUS=$(jq -r '.project.status // "unknown"' resp.json)
+          ENVIRONMENT=$(jq -r '.project.environment // "unknown"' resp.json)
+          PROJECT_TAGS=$(jq -rc '.project.tags // {}' resp.json)
+
+          if [ "$HTTP" = "200" ] && [ "$ALLOWED" = "true" ]; then
+            {
+              echo "### Governance gate: PASSED"
+              echo "- project: \`${{ steps.meta.outputs.project_id }}\` (status: $STATUS, stage: $ENVIRONMENT)"
+              echo "- required tags: \`${{ steps.meta.outputs.required_tags }}\`"
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "Governance gate passed."
+            exit 0
+          fi
+
+          # Rejected: surface exactly why, from the API's reason field.
+          {
+            echo "### Governance gate: REJECTED (HTTP $HTTP)"
+            echo "**Reason:** $REASON"
+            echo ""
+            echo "| field | value |"
+            echo "| --- | --- |"
+            echo "| project_id | \`${{ steps.meta.outputs.project_id }}\` |"
+            echo "| status | $STATUS |"
+            echo "| stage (environment) | $ENVIRONMENT |"
+            echo "| required tags (from bundle) | \`${{ steps.meta.outputs.required_tags }}\` |"
+            echo "| registered tags (on record) | \`$PROJECT_TAGS\` |"
+            echo ""
+            case "$REASON" in
+              *"must be approved"*) echo "Fix: get the project approved in the governance app before deploying." ;;
+              *"must be production"*) echo "Fix: register/update the project with development_stage=production." ;;
+              *"missing mandatory tags"*) echo "Fix: databricks.yml must declare all mandatory tags (project_id, data_classification, development_stage) in prod presets.tags." ;;
+              *"mandatory tag mismatch"*) echo "Fix: a mandatory tag value in databricks.yml does not match the governance record. Align project_id / data_classification / development_stage." ;;
+              *) echo "Fix: reconcile the bundle's mandatory tags with the governance app record." ;;
+            esac
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "::error::Governance gate rejected this deploy: $REASON"
+          exit 1
 
       - name: Deploy to prod
         run: databricks bundle deploy --target prod
