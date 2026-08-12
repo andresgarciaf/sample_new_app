@@ -1,0 +1,18 @@
+resources:
+  apps:
+    sample_new_app:
+      name: sample-new-app
+      description: Sample governed app - only reaches prod after the governance gate approves.
+      source_code_path: ../src
+      config:
+        # command lives in src/app.yaml (the file the Apps runtime reads). Only
+        # env is set here because ${var.*} resolves in DAB files, not app.yaml.
+        env:
+          # Resolved by DABs from the prod target's variables/presets. app.yaml
+          # cannot resolve ${var.*}, so the metadata is injected here.
+          - name: PROJECT_ID
+            value: ${var.project_id}
+          - name: DATA_CLASSIFICATION
+            value: internal
+          - name: COST_CENTER
+            value: sts-demo

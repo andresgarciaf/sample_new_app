@@ -1,14 +1,14 @@
 name: Governed deploy
 
-# Extracts governance metadata (project_id + prod tag keys) from databricks.yml,
-# validates it against the governance gate API, and only deploys to prod if the
-# project is registered, approved, in a production stage, and carries the tags.
+# Resolves the prod governance tags (project_id + values) from the bundle,
+# validates them against the governance gate API, and only deploys to prod if
+# the project is registered, approved, in a production stage, and every tag
+# value matches what the governance app has on record.
 #
-# DEMO-SCOPE TRUST NOTE: project_id and the required tag keys are read from the
-# same databricks.yml being deployed, so the repo self-attests its identity. A
-# production gate would bind project_id to the repo/workspace identity out of
-# band (a mapping the pushing repo cannot edit), not to a mutable file in the
-# deploy. Kept simple here for the demo.
+# DEMO-SCOPE TRUST NOTE: the tags are read from the same bundle being deployed,
+# so the repo self-attests its identity. A production gate would bind project_id
+# to the repo/workspace identity out of band (a mapping the pushing repo cannot
+# edit), not to a mutable file in the deploy. Kept simple here for the demo.
 
 on:
   push:
@@ -19,35 +19,44 @@ jobs:
   deploy:
     runs-on: ubuntu-latest
     environment: databricks
+    env:
+      DATABRICKS_HOST: ${{ secrets.DATABRICKS_HOST }}
+      DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_TOKEN }}
     steps:
       - uses: actions/checkout@v4
 
-      - name: Extract governance metadata from databricks.yml
+      - name: Install Databricks CLI
+        uses: databricks/setup-cli@main
+
+      - name: Resolve governance tags from the bundle
         id: meta
         run: |
           set -euo pipefail
-          PROJECT_ID=$(yq -r '.variables.project_id.default' databricks.yml)
-          TAG_KEYS=$(yq -r '.targets.prod.presets.tags | keys | join(",")' databricks.yml)
+          # bundle validate resolves ${var.*} and merges the target's presets to
+          # top-level .presets.tags (yq on the raw file can't resolve the vars).
+          databricks bundle validate --target prod -o json > bundle.json
+          PROJECT_ID=$(jq -r '.variables.project_id.value // .variables.project_id.default' bundle.json)
+          # Build "k1=v1,k2=v2" from the resolved presets.tags map.
+          REQUIRED_TAGS=$(jq -r '.presets.tags | to_entries | map("\(.key)=\(.value)") | join(",")' bundle.json)
           if [ -z "$PROJECT_ID" ] || [ "$PROJECT_ID" = "null" ]; then
-            echo "::error::No project_id declared in databricks.yml"; exit 1
+            echo "::error::No project_id resolved from the bundle"; exit 1
           fi
-          if [ -z "$TAG_KEYS" ] || [ "$TAG_KEYS" = "null" ]; then
-            echo "::error::No prod tags declared in databricks.yml (.targets.prod.presets.tags)"; exit 1
+          if [ -z "$REQUIRED_TAGS" ] || [ "$REQUIRED_TAGS" = "null" ]; then
+            echo "::error::No prod tags resolved (.targets.prod.presets.tags)"; exit 1
           fi
           echo "project_id=$PROJECT_ID" >> "$GITHUB_OUTPUT"
-          echo "tag_keys=$TAG_KEYS" >> "$GITHUB_OUTPUT"
-          echo "Extracted project_id=$PROJECT_ID tags=$TAG_KEYS"
+          echo "required_tags=$REQUIRED_TAGS" >> "$GITHUB_OUTPUT"
+          echo "Resolved project_id=$PROJECT_ID tags=$REQUIRED_TAGS"
 
       - name: Validate against governance gate
         env:
           GOVERNANCE_APP_URL: ${{ vars.GOVERNANCE_APP_URL }}
-          # The governance app is behind Databricks app auth; authenticate the
-          # gate call with the workspace token from the 'databricks' environment.
-          DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_TOKEN }}
         run: |
           set -euo pipefail
-          URL="${GOVERNANCE_APP_URL}/api/gate/${{ steps.meta.outputs.project_id }}?required_tags=${{ steps.meta.outputs.tag_keys }}"
-          echo "Calling gate: $URL"
+          # URL-encode the required_tags value (contains '=' and ','). jq -sRr @uri.
+          ENCODED=$(printf '%s' "${{ steps.meta.outputs.required_tags }}" | jq -sRr @uri)
+          URL="${GOVERNANCE_APP_URL}/api/gate/${{ steps.meta.outputs.project_id }}?required_tags=${ENCODED}"
+          echo "Calling gate for project ${{ steps.meta.outputs.project_id }}"
           # No -L: a bad/expired token makes Databricks app auth 302 to a login
           # page that returns 200. Following it would fail OPEN. Instead we do not
           # follow redirects and require allowed==true in the JSON body, so an auth
@@ -61,11 +70,5 @@ jobs:
           fi
           echo "Governance gate passed."
 
-      - name: Install Databricks CLI
-        uses: databricks/setup-cli@main
-
       - name: Deploy to prod
-        env:
-          DATABRICKS_HOST: ${{ secrets.DATABRICKS_HOST }}
-          DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_TOKEN }}
         run: databricks bundle deploy --target prod
