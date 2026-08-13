@@ -86,6 +86,20 @@ jobs:
             exit 1
           fi
 
+          # 401/403 come from the Databricks app auth layer, not the gate logic -
+          # the token is invalid or lacks "can use" on the app. Report it as auth,
+          # not as a governance rejection (the body has no reason).
+          if [ "$HTTP" = "401" ] || [ "$HTTP" = "403" ]; then
+            {
+              echo "### Governance gate: FAILED (auth, HTTP $HTTP)"
+              echo "The DATABRICKS_TOKEN was rejected by the app. Ensure the token is"
+              echo "valid and its identity has the 'Can use' permission on the"
+              echo "silicon-labs-governance app."
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::Governance gate auth failed (HTTP $HTTP). DATABRICKS_TOKEN invalid or lacks 'Can use' on the app."
+            exit 1
+          fi
+
           ALLOWED=$(jq -r '.allowed // false' resp.json)
           REASON=$(jq -r '.reason // "no reason returned"' resp.json)
           STATUS=$(jq -r '.project.status // "unknown"' resp.json)
