@@ -20,8 +20,12 @@ jobs:
     runs-on: ubuntu-latest
     environment: databricks
     env:
+      # Service principal OAuth (M2M). The CLI uses these for `bundle deploy`,
+      # and the gate step mints an OAuth token from them (Databricks Apps reject
+      # PATs at their auth layer - only OAuth bearer tokens are accepted).
       DATABRICKS_HOST: ${{ secrets.DATABRICKS_HOST }}
-      DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_TOKEN }}
+      DATABRICKS_CLIENT_ID: ${{ secrets.DATABRICKS_CLIENT_ID }}
+      DATABRICKS_CLIENT_SECRET: ${{ secrets.DATABRICKS_CLIENT_SECRET }}
     steps:
       - uses: actions/checkout@v4
 
@@ -51,27 +55,47 @@ jobs:
       - name: Validate against governance gate
         env:
           GOVERNANCE_APP_URL: ${{ vars.GOVERNANCE_APP_URL }}
+          # Passed via env (not inlined into the script) so tag/id values from
+          # the bundle cannot inject shell into this step, which holds the SP
+          # secret. GitHub expands these into env vars; the script reads "$VAR".
+          PROJECT_ID: ${{ steps.meta.outputs.project_id }}
+          REQUIRED_TAGS: ${{ steps.meta.outputs.required_tags }}
         run: |
           set -euo pipefail
+          # Databricks Apps accept only an OAuth bearer token (not a PAT), so
+          # mint one from the service principal client credentials. Creds go in
+          # the POST body via --data-urlencode (read from env), not in argv, so
+          # they never appear in the runner process list.
+          TOKEN=$(curl -sS -X POST "${DATABRICKS_HOST%/}/oidc/v1/token" \
+            --data-urlencode "grant_type=client_credentials" \
+            --data-urlencode "scope=all-apis" \
+            --data-urlencode "client_id=${DATABRICKS_CLIENT_ID}" \
+            --data-urlencode "client_secret=${DATABRICKS_CLIENT_SECRET}" \
+            | jq -r '.access_token // empty')
+          if [ -z "$TOKEN" ]; then
+            echo "::error::Failed to mint OAuth token from DATABRICKS_CLIENT_ID/SECRET. Check the service principal credentials."
+            exit 1
+          fi
+
           # Strip any trailing slash from the configured URL. A trailing slash
           # would produce a '//api/gate' path, which Databricks answers with a
           # 301 redirect (non-JSON) and the gate check would fail closed.
           BASE_URL="${GOVERNANCE_APP_URL%/}"
           # URL-encode the required_tags value (contains '=' and ','). jq -sRr @uri.
-          ENCODED=$(printf '%s' "${{ steps.meta.outputs.required_tags }}" | jq -sRr @uri)
-          URL="${BASE_URL}/api/gate/${{ steps.meta.outputs.project_id }}?required_tags=${ENCODED}"
-          echo "Calling gate for project ${{ steps.meta.outputs.project_id }}"
+          ENCODED=$(printf '%s' "$REQUIRED_TAGS" | jq -sRr @uri)
+          URL="${BASE_URL}/api/gate/$PROJECT_ID?required_tags=${ENCODED}"
+          echo "Calling gate for project $PROJECT_ID"
           # No -L: a bad/expired token makes Databricks app auth 302 to a login
           # page that returns 200. Following it would fail OPEN. Instead we do not
           # follow redirects and require allowed==true in the JSON body, so an auth
           # redirect (HTML, no 'allowed' field) fails CLOSED.
           HTTP=$(curl -sS -o resp.json -w "%{http_code}" \
-            -H "Authorization: Bearer ${DATABRICKS_TOKEN}" "$URL")
+            -H "Authorization: Bearer ${TOKEN}" "$URL")
           echo "Gate response ($HTTP):"; cat resp.json; echo
 
           # Is the response valid JSON at all? A non-JSON body means the gate was
           # never reached - typically Databricks app auth returned an HTML login
-          # page (bad/expired DATABRICKS_TOKEN) or GOVERNANCE_APP_URL is wrong.
+          # page (bad OAuth token) or GOVERNANCE_APP_URL is wrong.
           # NOTE: check JSON validity separately from the boolean value - `jq -e`
           # exits non-zero when the value is literally `false`, which would send
           # every legitimate rejection down this branch.
@@ -79,24 +103,24 @@ jobs:
             {
               echo "### Governance gate: FAILED (invalid response)"
               echo "HTTP $HTTP - the gate did not return JSON. This usually means the"
-              echo "\`DATABRICKS_TOKEN\` is missing/expired (Databricks app auth returned a"
-              echo "login page) or \`GOVERNANCE_APP_URL\` is wrong."
+              echo "OAuth token was rejected (Databricks app auth returned a login"
+              echo "page) or \`GOVERNANCE_APP_URL\` is wrong."
             } >> "$GITHUB_STEP_SUMMARY"
-            echo "::error::Governance gate returned a non-JSON response (HTTP $HTTP). Check DATABRICKS_TOKEN and GOVERNANCE_APP_URL."
+            echo "::error::Governance gate returned a non-JSON response (HTTP $HTTP). Check the service principal credentials and GOVERNANCE_APP_URL."
             exit 1
           fi
 
           # 401/403 come from the Databricks app auth layer, not the gate logic -
-          # the token is invalid or lacks "can use" on the app. Report it as auth,
-          # not as a governance rejection (the body has no reason).
+          # the SP token is invalid or lacks "can use" on the app. Report it as
+          # auth, not as a governance rejection (the body has no reason).
           if [ "$HTTP" = "401" ] || [ "$HTTP" = "403" ]; then
             {
               echo "### Governance gate: FAILED (auth, HTTP $HTTP)"
-              echo "The DATABRICKS_TOKEN was rejected by the app. Ensure the token is"
-              echo "valid and its identity has the 'Can use' permission on the"
-              echo "silicon-labs-governance app."
+              echo "The service principal's OAuth token was rejected by the app."
+              echo "Ensure the SP (DATABRICKS_CLIENT_ID) has the 'Can use' permission"
+              echo "on the silicon-labs-governance app."
             } >> "$GITHUB_STEP_SUMMARY"
-            echo "::error::Governance gate auth failed (HTTP $HTTP). DATABRICKS_TOKEN invalid or lacks 'Can use' on the app."
+            echo "::error::Governance gate auth failed (HTTP $HTTP). Service principal lacks 'Can use' on the app or credentials are invalid."
             exit 1
           fi
 
@@ -109,8 +133,8 @@ jobs:
           if [ "$HTTP" = "200" ] && [ "$ALLOWED" = "true" ]; then
             {
               echo "### Governance gate: PASSED"
-              echo "- project: \`${{ steps.meta.outputs.project_id }}\` (status: $STATUS, stage: $ENVIRONMENT)"
-              echo "- required tags: \`${{ steps.meta.outputs.required_tags }}\`"
+              echo "- project: \`$PROJECT_ID\` (status: $STATUS, stage: $ENVIRONMENT)"
+              echo "- required tags: \`$REQUIRED_TAGS\`"
             } >> "$GITHUB_STEP_SUMMARY"
             echo "Governance gate passed."
             exit 0
@@ -123,10 +147,10 @@ jobs:
             echo ""
             echo "| field | value |"
             echo "| --- | --- |"
-            echo "| project_id | \`${{ steps.meta.outputs.project_id }}\` |"
+            echo "| project_id | \`$PROJECT_ID\` |"
             echo "| status | $STATUS |"
             echo "| stage (environment) | $ENVIRONMENT |"
-            echo "| required tags (from bundle) | \`${{ steps.meta.outputs.required_tags }}\` |"
+            echo "| required tags (from bundle) | \`$REQUIRED_TAGS\` |"
             echo "| registered tags (on record) | \`$PROJECT_TAGS\` |"
             echo ""
             case "$REASON" in
