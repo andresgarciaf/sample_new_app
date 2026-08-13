@@ -67,16 +67,20 @@ jobs:
           set -euo pipefail
           # Databricks Apps accept only an OAuth bearer token (not a PAT), so
           # mint one from the service principal client credentials. The request
-          # body is read from a curl -K config on stdin; curl expands the $VARs
-          # from its own environment, so the secret is never a shell argument
-          # (it stays out of the runner process arg list).
-          TOKEN=$(curl -sS -X POST "${DATABRICKS_HOST%/}/oidc/v1/token" -K - <<'EOF' | jq -r '.access_token // empty'
-          data-urlencode = "grant_type=client_credentials"
-          data-urlencode = "scope=all-apis"
-          data-urlencode = "client_id=$DATABRICKS_CLIENT_ID"
-          data-urlencode = "client_secret=$DATABRICKS_CLIENT_SECRET"
-          EOF
-          )
+          # body is written to a temp file (curl reads it with --data @file), so
+          # the secret is never a curl argument in the runner process arg list.
+          # jq --arg URL-encodes each value safely.
+          BODY_FILE="$(mktemp)"
+          trap 'rm -f "$BODY_FILE"' EXIT
+          jq -rn \
+            --arg id "$DATABRICKS_CLIENT_ID" \
+            --arg secret "$DATABRICKS_CLIENT_SECRET" \
+            '"grant_type=client_credentials&scope=all-apis"
+             + "&client_id=" + ($id|@uri)
+             + "&client_secret=" + ($secret|@uri)' > "$BODY_FILE"
+          TOKEN=$(curl -sS -X POST "${DATABRICKS_HOST%/}/oidc/v1/token" \
+            -H "Content-Type: application/x-www-form-urlencoded" \
+            --data "@$BODY_FILE" | jq -r '.access_token // empty')
           if [ -z "$TOKEN" ]; then
             echo "::error::Failed to mint OAuth token from DATABRICKS_CLIENT_ID/SECRET. Check the service principal credentials."
             exit 1
