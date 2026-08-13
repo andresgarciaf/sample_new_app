@@ -16,6 +16,9 @@ variables:
   project_id:
     description: Governance project id (from the governance app). The deploy workflow validates this against the gate API before prod deploy.
     default: "slp-6f614bce"
+  deploy_sp_id:
+    description: Application (client) id of the service principal that deploys prod in CI. Set via BUNDLE_VAR_deploy_sp_id (from DATABRICKS_CLIENT_ID) in the workflow.
+    default: ""
 
 targets:
   dev:
@@ -34,8 +37,9 @@ targets:
     mode: production
     workspace:
       host: https://adb-7405615905758195.15.azuredatabricks.net
-      # We explicitly deploy to /Workspace/Users/andres.garcia@databricks.com to make sure we only have a single copy.
-      root_path: /Workspace/Users/andres.garcia@databricks.com/.bundle/${bundle.name}/${bundle.target}
+      # No hardcoded root_path: CI deploys as a service principal, which cannot
+      # write under another user's /Workspace/Users path. Let production mode
+      # default the root_path under the deploying identity (the SP).
     # Governance metadata applied to all prod resources. The deploy workflow extracts
     # these tag keys from source and validates the project against the gate API.
     presets:
@@ -50,5 +54,9 @@ targets:
       catalog: amer_sts_persistent_ws
       schema: prod
     permissions:
+      # The CI service principal must be able to manage the deployed resources.
+      # Set var.deploy_sp_id to the SP application (client) id used in CI.
+      - service_principal_name: ${var.deploy_sp_id}
+        level: CAN_MANAGE
       - user_name: andres.garcia@databricks.com
         level: CAN_MANAGE

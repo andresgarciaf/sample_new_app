@@ -26,6 +26,9 @@ jobs:
       DATABRICKS_HOST: ${{ secrets.DATABRICKS_HOST }}
       DATABRICKS_CLIENT_ID: ${{ secrets.DATABRICKS_CLIENT_ID }}
       DATABRICKS_CLIENT_SECRET: ${{ secrets.DATABRICKS_CLIENT_SECRET }}
+      # The deploying SP must be granted CAN_MANAGE on prod resources; DABs reads
+      # this into var.deploy_sp_id (referenced in databricks.yml prod permissions).
+      BUNDLE_VAR_deploy_sp_id: ${{ secrets.DATABRICKS_CLIENT_ID }}
     steps:
       - uses: actions/checkout@v4
 
