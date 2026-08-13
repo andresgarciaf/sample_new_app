@@ -53,9 +53,13 @@ jobs:
           GOVERNANCE_APP_URL: ${{ vars.GOVERNANCE_APP_URL }}
         run: |
           set -euo pipefail
+          # Strip any trailing slash from the configured URL. A trailing slash
+          # would produce a '//api/gate' path, which Databricks answers with a
+          # 301 redirect (non-JSON) and the gate check would fail closed.
+          BASE_URL="${GOVERNANCE_APP_URL%/}"
           # URL-encode the required_tags value (contains '=' and ','). jq -sRr @uri.
           ENCODED=$(printf '%s' "${{ steps.meta.outputs.required_tags }}" | jq -sRr @uri)
-          URL="${GOVERNANCE_APP_URL}/api/gate/${{ steps.meta.outputs.project_id }}?required_tags=${ENCODED}"
+          URL="${BASE_URL}/api/gate/${{ steps.meta.outputs.project_id }}?required_tags=${ENCODED}"
           echo "Calling gate for project ${{ steps.meta.outputs.project_id }}"
           # No -L: a bad/expired token makes Databricks app auth 302 to a login
           # page that returns 200. Following it would fail OPEN. Instead we do not
