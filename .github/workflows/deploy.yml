@@ -63,15 +63,17 @@ jobs:
         run: |
           set -euo pipefail
           # Databricks Apps accept only an OAuth bearer token (not a PAT), so
-          # mint one from the service principal client credentials. Creds go in
-          # the POST body via --data-urlencode (read from env), not in argv, so
-          # they never appear in the runner process list.
-          TOKEN=$(curl -sS -X POST "${DATABRICKS_HOST%/}/oidc/v1/token" \
-            --data-urlencode "grant_type=client_credentials" \
-            --data-urlencode "scope=all-apis" \
-            --data-urlencode "client_id=${DATABRICKS_CLIENT_ID}" \
-            --data-urlencode "client_secret=${DATABRICKS_CLIENT_SECRET}" \
-            | jq -r '.access_token // empty')
+          # mint one from the service principal client credentials. The request
+          # body is read from a curl -K config on stdin; curl expands the $VARs
+          # from its own environment, so the secret is never a shell argument
+          # (it stays out of the runner process arg list).
+          TOKEN=$(curl -sS -X POST "${DATABRICKS_HOST%/}/oidc/v1/token" -K - <<'EOF' | jq -r '.access_token // empty'
+          data-urlencode = "grant_type=client_credentials"
+          data-urlencode = "scope=all-apis"
+          data-urlencode = "client_id=$DATABRICKS_CLIENT_ID"
+          data-urlencode = "client_secret=$DATABRICKS_CLIENT_SECRET"
+          EOF
+          )
           if [ -z "$TOKEN" ]; then
             echo "::error::Failed to mint OAuth token from DATABRICKS_CLIENT_ID/SECRET. Check the service principal credentials."
             exit 1
@@ -81,9 +83,11 @@ jobs:
           # would produce a '//api/gate' path, which Databricks answers with a
           # 301 redirect (non-JSON) and the gate check would fail closed.
           BASE_URL="${GOVERNANCE_APP_URL%/}"
-          # URL-encode the required_tags value (contains '=' and ','). jq -sRr @uri.
+          # URL-encode both path and query segments (values come from the bundle;
+          # an unencoded project_id could otherwise smuggle query params). jq @uri.
           ENCODED=$(printf '%s' "$REQUIRED_TAGS" | jq -sRr @uri)
-          URL="${BASE_URL}/api/gate/$PROJECT_ID?required_tags=${ENCODED}"
+          PID_ENC=$(printf '%s' "$PROJECT_ID" | jq -sRr @uri)
+          URL="${BASE_URL}/api/gate/${PID_ENC}?required_tags=${ENCODED}"
           echo "Calling gate for project $PROJECT_ID"
           # No -L: a bad/expired token makes Databricks app auth 302 to a login
           # page that returns 200. Following it would fail OPEN. Instead we do not
